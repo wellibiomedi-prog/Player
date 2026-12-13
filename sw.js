@@ -1,6 +1,6 @@
 // Guarda o app no aparelho para abrir sem internet.
 // Com internet, busca a versão mais nova da página; sem internet, usa a cópia guardada.
-const CACHE = 'player-offline-v2';
+const CACHE = 'player-offline-v3';
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', (e) => {

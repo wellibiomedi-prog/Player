@@ -226,7 +226,7 @@ body.selecting #nav,body.selecting #mini{display:none!important}
     <button id="bLyr"><span data-i="lyrics"></span><span>Letra</span></button>
     <button id="bQueue"><span data-i="queueBig"></span><span>Fila</span></button>
     <button id="bTimer"><span data-i="moon"></span><span id="timerLbl">Timer</span></button>
-    <button id="bEq"><span data-i="eq"></span><span>Equalizador</span></button>
+    <button id="bEq"><span data-i="eq"></span><span id="somLbl">Som</span></button>
   </div>
 </section>
 
@@ -971,14 +971,14 @@ async function renderSettings(L) {
       <div class="swatches">${colors.map((c) => `<button class="sw ${c === accent ? 'on' : ''}" data-act="accent" data-color="${c}" style="background:${c}" aria-label="Cor ${c}"></button>`).join('')}</div>
     </div>
     <div class="card"><h2>Som</h2>
-      <p>Equalizador: <b>${EQ.on ? 'ligado' : 'desligado'}</b></p>
-      <button class="pill ghost" data-act="eq" style="align-self:flex-start">${ic('eq', 18)}Abrir equalizador</button>
+      <p>Volume: <b>${Math.round(EQ.boost * 100)}%</b> · Equalizador: <b>${EQ.on ? 'ligado' : 'desligado'}</b></p>
+      <button class="pill ghost" data-act="eq" style="align-self:flex-start">${ic('eq', 18)}Volume e equalizador</button>
     </div>
     <div class="card"><h2>Biblioteca</h2>
       <p>Para juntar letras às músicas, importe arquivos <b>.lrc</b> ou <b>.txt</b> com o mesmo nome do arquivo da música.</p>
       <button class="danger-btn" data-act="clearAll">Apagar todas as músicas do aparelho</button>
     </div>
-    <p style="text-align:center;font-size:12px;color:var(--muted);margin:20px 0">Player Offline · versão 2 · suas músicas nunca saem do aparelho</p>`;
+    <p style="text-align:center;font-size:12px;color:var(--muted);margin:20px 0">Player Offline · versão 3 · suas músicas nunca saem do aparelho</p>`;
   try {
     if (navigator.storage && navigator.storage.estimate) {
       const e = await navigator.storage.estimate();
@@ -1243,10 +1243,12 @@ const EQF = [
   { f: 14000, type: 'highshelf', l: '14 kHz' }
 ];
 const PRESETS = { Normal: [0, 0, 0, 0, 0], Graves: [7, 4, 0, 0, 0], Vocal: [-2, 0, 4, 3, 0], Agudos: [0, 0, 0, 3, 6], Rock: [4, 2, -1, 2, 4], Pop: [-1, 2, 4, 2, -1], Eletrônica: [5, 3, 0, 2, 4] };
-const EQ = { on: store.get('op_eq_on', false), g: store.get('op_eq_g', [0, 0, 0, 0, 0]) };
-let ac = null, master = null, filters = [];
+const EQ = { on: store.get('op_eq_on', false), g: store.get('op_eq_g', [0, 0, 0, 0, 0]), boost: store.get('op_boost', 1) };
+const BOOSTS = [1, 1.25, 1.5, 2];
+let ac = null, master = null, filters = [], booster = null;
+const needGraph = () => EQ.on || EQ.boost > 1;
 function ensureGraph() {
-  if (ac || !EQ.on) return;
+  if (ac || !needGraph()) return;
   const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
   try {
     ac = new AC();
@@ -1256,19 +1258,43 @@ function ensureGraph() {
       if (b.type === 'peaking') f.Q.value = 1;
       f.gain.value = EQ.g[i] || 0; node.connect(f); node = f; return f;
     });
-    master = ac.createGain(); node.connect(master); master.connect(ac.destination);
-  } catch (e) { ac = null; master = null; filters = []; }
+    // Volume extra: aumenta o sinal e um limitador segura os picos para não estourar.
+    booster = ac.createGain(); booster.gain.value = EQ.boost;
+    const limiter = ac.createDynamicsCompressor();
+    limiter.threshold.value = -1; limiter.knee.value = 0; limiter.ratio.value = 20;
+    limiter.attack.value = 0.003; limiter.release.value = 0.25;
+    master = ac.createGain();
+    node.connect(booster); booster.connect(limiter); limiter.connect(master); master.connect(ac.destination);
+  } catch (e) { ac = null; master = null; filters = []; booster = null; }
 }
-function applyEq() { filters.forEach((f, i) => { f.gain.value = EQ.on ? (EQ.g[i] || 0) : 0; }); }
+function applyEq() {
+  filters.forEach((f, i) => { f.gain.value = EQ.on ? (EQ.g[i] || 0) : 0; });
+  if (booster) booster.gain.value = EQ.boost;
+  updateSomUI();
+}
+function updateSomUI() {
+  const b = $('#bEq'); if (!b) return;
+  b.classList.toggle('on', EQ.on || EQ.boost > 1);
+  $('#somLbl').textContent = EQ.boost > 1 ? `Som ${Math.round(EQ.boost * 100)}%` : 'Som';
+}
+// Desligar o processamento de som exige reiniciar o app (limite do navegador).
+function restartWithoutGraph(msg) {
+  saveState(); toast(msg + '… o app vai reiniciar', 2000);
+  setTimeout(() => location.reload(), 900);
+}
 const fmtDb = (v) => (v > 0 ? '+' : '') + v + ' dB';
 const sameArr = (a, b) => a.every((x, i) => x === b[i]);
 function eqSheet() {
   const g = EQ.g;
   openSheet(`<div class="sh-pad ${EQ.on ? '' : 'eqoff'}" style="display:flex;flex-direction:column;gap:14px">
+    <div style="font-size:17px;font-weight:700">Volume extra</div>
+    <div class="chips" style="margin:0;padding:0">${BOOSTS.map((v) => `<button class="chip ${EQ.boost === v ? 'on' : ''}" data-boost="${v}">${Math.round(v * 100)}%</button>`).join('')}</div>
+    ${EQ.boost >= 1.5 ? '<p style="margin:0;font-size:13px;line-height:1.45;color:var(--muted)">Em volume muito alto o som pode distorcer. Com fone de ouvido, cuidado com a audição.</p>' : ''}
+    <div style="height:1px;background:var(--line);margin:2px 0"></div>
     <div class="hrow"><div style="font-size:17px;font-weight:700">Equalizador</div><button class="switch ${EQ.on ? 'on' : ''}" id="eqSw" role="switch" aria-checked="${EQ.on}" aria-label="Ligar equalizador"></button></div>
     <div class="chips" style="margin:0;padding:0;flex-wrap:wrap">${Object.keys(PRESETS).map((k) => `<button class="chip ${sameArr(g, PRESETS[k]) ? 'on' : ''}" data-pre="${k}">${k}</button>`).join('')}</div>
     ${EQF.map((b, i) => `<label class="eqrow"><span>${b.l}</span><input type="range" min="-12" max="12" step="1" value="${g[i]}" data-band="${i}" aria-label="${b.l}" style="--p:${((g[i] + 12) / 24) * 100}%"><b id="eqv${i}">${fmtDb(g[i])}</b></label>`).join('')}
-    <div class="warn">No iPhone, com o equalizador ligado a música pode parar quando você bloqueia a tela ou sai do app. Para ouvir com a tela bloqueada, deixe desligado.</div>
+    <div class="warn">No iPhone, com o volume extra ou o equalizador ligados, a música pode parar quando você bloqueia a tela ou sai do app. Para ouvir com a tela bloqueada, deixe o volume em 100% e o equalizador desligado.</div>
     <button class="sh-item cancel" data-close>Fechar</button></div>`, () => {});
   sheetHandler = null;
   const card = sheetEl.querySelector('.card2');
@@ -1278,12 +1304,23 @@ function eqSheet() {
       EQ.on = true; store.set('op_eq_on', true);
       ensureGraph(); if (ac) ac.resume().catch(() => {});
       applyEq(); eqSheet(); if (ui.tab === 'settings') renderList();
-    } else if (ac) {
-      store.set('op_eq_on', false); saveState();
-      toast('Desligando o equalizador… o app vai reiniciar', 2000);
-      setTimeout(() => location.reload(), 900);
-    } else { EQ.on = false; store.set('op_eq_on', false); eqSheet(); if (ui.tab === 'settings') renderList(); }
+    } else {
+      EQ.on = false; store.set('op_eq_on', false);
+      if (ac && !needGraph()) { restartWithoutGraph('Desligando o equalizador'); return; }
+      applyEq(); eqSheet(); if (ui.tab === 'settings') renderList();
+    }
   };
+  card.querySelectorAll('[data-boost]').forEach((b) => {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      const v = +b.dataset.boost; if (v === EQ.boost) return;
+      EQ.boost = v; store.set('op_boost', v);
+      if (v > 1) { ensureGraph(); if (ac) ac.resume().catch(() => {}); }
+      if (ac && !needGraph()) { restartWithoutGraph('Voltando o volume para 100%'); return; }
+      applyEq(); eqSheet(); if (ui.tab === 'settings') renderList();
+      toast(`Volume ${Math.round(v * 100)}%`, 1200);
+    };
+  });
   card.querySelectorAll('[data-pre]').forEach((b) => {
     b.onclick = (e) => { e.stopPropagation(); EQ.g = PRESETS[b.dataset.pre].slice(); store.set('op_eq_g', EQ.g); applyEq(); eqSheet(); };
   });
@@ -1319,7 +1356,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && ac
     P.qi = P.queue.indexOf(curId);
     if (P.qi > -1) P.cur = curId; else { P.queue = []; P.qi = -1; }
   }
-  render(); updateNow();
+  render(); updateNow(); updateSomUI();
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 })();
 </script>

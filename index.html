@@ -516,7 +516,7 @@ fileInput.addEventListener('change', async () => {
 /* ---------- Player ---------- */
 const audio = new Audio();
 audio.preload = 'auto';
-const P = { queue: [], qi: -1, cur: null, loaded: false, shuffle: store.get('op_shuffle', false), repeat: store.get('op_repeat', 'off'), url: null, base: [] };
+const P = { tok: 0, urlOwned: false, queue: [], qi: -1, cur: null, loaded: false, shuffle: store.get('op_shuffle', false), repeat: store.get('op_repeat', 'off'), url: null, base: [] };
 
 // O iPhone só deixa tocar som depois de um toque. Destravamos o player no primeiro toque.
 let silentUrl = null, unlocked = false;
@@ -530,7 +530,6 @@ function silentWav() {
   return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
 }
 function unlock() {
-  if (EQ.on) { ensureGraph(); if (ac && ac.state !== 'running') ac.resume().catch(() => {}); }
   if (unlocked) return; unlocked = true;
   if (audio.src) return;
   silentUrl = silentWav(); audio.src = silentUrl;
@@ -542,16 +541,32 @@ document.addEventListener('click', unlock, true);
 async function loadCur(autoplay, startAt = 0) {
   const id = P.queue[P.qi];
   if (!id) return;
-  const rec = await DB.get('files', id);
-  if (!rec) { toast('Arquivo não encontrado.'); return; }
-  if (P.url) URL.revokeObjectURL(P.url);
-  P.url = URL.createObjectURL(new Blob([rec.buf], { type: rec.type || 'audio/mpeg' }));
+  const tok = ++P.tok;
+  let url = null, owned = false;
+  if (needFx()) {
+    P.cur = id; updateNow();
+    const slow = setTimeout(() => toast('Preparando o som…', 20000), 400);
+    try { url = await renderFx(id); }
+    catch (e) { toast(e && e.message === 'long' ? 'Música longa demais para o volume extra. Tocando normal.' : 'Não deu para preparar o som. Tocando normal.', 3000); }
+    clearTimeout(slow);
+    if (tok !== P.tok) return;
+    if (url) $('#toast').classList.remove('show');
+  }
+  if (!url) {
+    const rec = await DB.get('files', id);
+    if (tok !== P.tok) return;
+    if (!rec) { toast('Arquivo não encontrado.'); return; }
+    url = URL.createObjectURL(new Blob([rec.buf], { type: rec.type || 'audio/mpeg' })); owned = true;
+  }
+  if (P.url && P.urlOwned) URL.revokeObjectURL(P.url);
+  P.url = url; P.urlOwned = owned;
   P.cur = id; P.loaded = true;
   audio.src = P.url;
   if (startAt) audio.addEventListener('loadedmetadata', () => { try { audio.currentTime = startAt; } catch {} }, { once: true });
   updateNow(); setMeta(); saveState(); renderList();
   if (LY.open) renderLyrics();
   if (autoplay) { try { await audio.play(); } catch (e) { updatePlayIcons(); } }
+  if (needFx()) prefetchNext();
 }
 function playList(ids, startId) {
   if (!ids.length) return;
@@ -978,7 +993,7 @@ async function renderSettings(L) {
       <p>Para juntar letras às músicas, importe arquivos <b>.lrc</b> ou <b>.txt</b> com o mesmo nome do arquivo da música.</p>
       <button class="danger-btn" data-act="clearAll">Apagar todas as músicas do aparelho</button>
     </div>
-    <p style="text-align:center;font-size:12px;color:var(--muted);margin:20px 0">Player Offline · versão 3 · suas músicas nunca saem do aparelho</p>`;
+    <p style="text-align:center;font-size:12px;color:var(--muted);margin:20px 0">Player Offline · versão 4 · suas músicas nunca saem do aparelho</p>`;
   try {
     if (navigator.storage && navigator.storage.estimate) {
       const e = await navigator.storage.estimate();
@@ -1217,13 +1232,7 @@ function checkSleep() {
   if (SL.end && Date.now() >= SL.end) { clearInterval(SL.iv); SL.iv = null; SL.end = 0; fadeOutPause(); toast('Timer: música pausada', 2000); }
   updateSleepUI();
 }
-function fadeOutPause() {
-  if (master && ac) {
-    const g = master.gain, t = ac.currentTime;
-    g.cancelScheduledValues(t); g.setValueAtTime(g.value, t); g.linearRampToValueAtTime(0.0001, t + 3);
-    setTimeout(() => { audio.pause(); g.cancelScheduledValues(ac.currentTime); g.setValueAtTime(1, ac.currentTime); }, 3100);
-  } else audio.pause();
-}
+function fadeOutPause() { audio.pause(); }
 function updateSleepUI() {
   const on = !!(SL.end || SL.song);
   $('#bTimer').classList.toggle('on', on);
@@ -1236,7 +1245,9 @@ function sleepMenu() {
   menu('Timer para dormir', items);
 }
 
-/* ---------- Equalizador ---------- */
+/* ---------- Volume extra e equalizador ----------
+   O som é preparado antes de tocar (numa cópia da música, só na memória).
+   Assim a música toca como um arquivo normal e continua com a tela bloqueada. */
 const EQF = [
   { f: 60, type: 'lowshelf', l: '60 Hz' }, { f: 230, type: 'peaking', l: '230 Hz' },
   { f: 910, type: 'peaking', l: '910 Hz' }, { f: 3600, type: 'peaking', l: '3,6 kHz' },
@@ -1245,42 +1256,114 @@ const EQF = [
 const PRESETS = { Normal: [0, 0, 0, 0, 0], Graves: [7, 4, 0, 0, 0], Vocal: [-2, 0, 4, 3, 0], Agudos: [0, 0, 0, 3, 6], Rock: [4, 2, -1, 2, 4], Pop: [-1, 2, 4, 2, -1], Eletrônica: [5, 3, 0, 2, 4] };
 const EQ = { on: store.get('op_eq_on', false), g: store.get('op_eq_g', [0, 0, 0, 0, 0]), boost: store.get('op_boost', 1) };
 const BOOSTS = [1, 1.25, 1.5, 2];
-let ac = null, master = null, filters = [], booster = null;
-const needGraph = () => EQ.on || EQ.boost > 1;
-function ensureGraph() {
-  if (ac || !needGraph()) return;
-  const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
-  try {
-    ac = new AC();
-    let node = ac.createMediaElementSource(audio);
-    filters = EQF.map((b, i) => {
-      const f = ac.createBiquadFilter(); f.type = b.type; f.frequency.value = b.f;
-      if (b.type === 'peaking') f.Q.value = 1;
-      f.gain.value = EQ.g[i] || 0; node.connect(f); node = f; return f;
-    });
-    // Volume extra: aumenta o sinal e um limitador segura os picos para não estourar.
-    booster = ac.createGain(); booster.gain.value = EQ.boost;
-    const limiter = ac.createDynamicsCompressor();
-    limiter.threshold.value = -1; limiter.knee.value = 0; limiter.ratio.value = 20;
-    limiter.attack.value = 0.003; limiter.release.value = 0.25;
-    master = ac.createGain();
-    node.connect(booster); booster.connect(limiter); limiter.connect(master); master.connect(ac.destination);
-  } catch (e) { ac = null; master = null; filters = []; booster = null; }
+const MAX_FX_SECONDS = 20 * 60;
+const needFx = () => EQ.on || EQ.boost > 1;
+const fxKey = () => EQ.boost + '|' + (EQ.on ? EQ.g.join(',') : 'off');
+const fxCache = new Map(); // "id#ajustes" -> Promise<url>
+
+function decodeAudio(ab) {
+  const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const ctx = new OAC(2, 1, 44100);
+  return new Promise((res, rej) => {
+    const r = ctx.decodeAudioData(ab, res, rej);
+    if (r && r.then) r.then(res, rej);
+  });
 }
-function applyEq() {
-  filters.forEach((f, i) => { f.gain.value = EQ.on ? (EQ.g[i] || 0) : 0; });
-  if (booster) booster.gain.value = EQ.boost;
-  updateSomUI();
+function encodeWav(ab) {
+  const ch = Math.min(2, ab.numberOfChannels), n = ab.length, sr = ab.sampleRate;
+  const buf = new ArrayBuffer(44 + n * ch * 2), v = new DataView(buf);
+  const w = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + n * ch * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, ch, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * ch * 2, true); v.setUint16(32, ch * 2, true); v.setUint16(34, 16, true);
+  w(36, 'data'); v.setUint32(40, n * ch * 2, true);
+  const out = new Int16Array(buf, 44), chans = [];
+  for (let c = 0; c < ch; c++) chans.push(ab.getChannelData(c));
+  let o = 0;
+  for (let i = 0; i < n; i++) for (let c = 0; c < ch; c++) {
+    let x = chans[c][i]; x = x < -1 ? -1 : x > 1 ? 1 : x;
+    out[o++] = x < 0 ? x * 32768 : x * 32767;
+  }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+function renderFx(id) {
+  const key = id + '#' + fxKey();
+  if (fxCache.has(key)) return fxCache.get(key);
+  const g = EQ.g.slice(), boost = EQ.boost, eqOn = EQ.on;
+  const job = (async () => {
+    const rec = await DB.get('files', id);
+    if (!rec) throw new Error('missing');
+    const s = byId(id);
+    if (s && s.duration > MAX_FX_SECONDS) throw new Error('long');
+    const src = await decodeAudio(rec.buf.slice(0));
+    if (src.duration > MAX_FX_SECONDS) throw new Error('long');
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const ch = Math.min(2, src.numberOfChannels);
+    const off = new OAC(ch, src.length, src.sampleRate);
+    const bs = off.createBufferSource(); bs.buffer = src;
+    let node = bs;
+    if (eqOn) EQF.forEach((b, i) => {
+      const f = off.createBiquadFilter(); f.type = b.type; f.frequency.value = b.f;
+      if (b.type === 'peaking') f.Q.value = 1;
+      f.gain.value = g[i] || 0; node.connect(f); node = f;
+    });
+    const gain = off.createGain(); gain.gain.value = boost; node.connect(gain); node = gain;
+    // Limitador: segura os picos para o som não estourar.
+    const lim = off.createDynamicsCompressor();
+    lim.threshold.value = -1; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.003; lim.release.value = 0.25;
+    node.connect(lim); lim.connect(off.destination);
+    bs.start(0);
+    const rendered = await new Promise((res, rej) => {
+      off.oncomplete = (e) => res(e.renderedBuffer);
+      const r = off.startRendering();
+      if (r && r.then) r.then(res, rej);
+    });
+    return URL.createObjectURL(encodeWav(rendered));
+  })();
+  fxCache.set(key, job);
+  job.catch(() => fxCache.delete(key));
+  return job;
+}
+function nextId() {
+  if (P.repeat === 'one') return null;
+  return P.queue[P.qi + 1] || (P.repeat === 'all' ? P.queue[0] : null);
+}
+// Guarda só a música atual e a próxima, para não encher a memória.
+function pruneFx() {
+  const keep = new Set([P.cur, nextId()].filter(Boolean).map((id) => id + '#' + fxKey()));
+  for (const [k, job] of fxCache) {
+    if (keep.has(k)) continue;
+    fxCache.delete(k);
+    job.then((u) => { if (u !== P.url) URL.revokeObjectURL(u); }).catch(() => {});
+  }
+}
+function prefetchNext() {
+  pruneFx();
+  const n = nextId();
+  if (n && n !== P.cur) setTimeout(() => { if (needFx()) renderFx(n).catch(() => {}); }, 2500);
+}
+function clearFx() {
+  for (const [, job] of fxCache) job.then((u) => { if (u !== P.url) URL.revokeObjectURL(u); }).catch(() => {});
+  fxCache.clear();
+}
+// Quando os ajustes mudam, prepara de novo a música que está tocando, do mesmo ponto.
+let fxT = null;
+function fxChanged() {
+  store.set('op_eq_on', EQ.on); store.set('op_eq_g', EQ.g); store.set('op_boost', EQ.boost);
+  updateSomUI(); if (ui.tab === 'settings') renderList();
+  clearTimeout(fxT);
+  fxT = setTimeout(() => {
+    clearFx();
+    if (P.cur && P.loaded) {
+      const t = audio.currentTime || 0, wasPlaying = !audio.paused;
+      loadCur(wasPlaying, t);
+    }
+  }, 500);
 }
 function updateSomUI() {
   const b = $('#bEq'); if (!b) return;
-  b.classList.toggle('on', EQ.on || EQ.boost > 1);
+  b.classList.toggle('on', needFx());
   $('#somLbl').textContent = EQ.boost > 1 ? `Som ${Math.round(EQ.boost * 100)}%` : 'Som';
-}
-// Desligar o processamento de som exige reiniciar o app (limite do navegador).
-function restartWithoutGraph(msg) {
-  saveState(); toast(msg + '… o app vai reiniciar', 2000);
-  setTimeout(() => location.reload(), 900);
 }
 const fmtDb = (v) => (v > 0 ? '+' : '') + v + ' dB';
 const sameArr = (a, b) => a.every((x, i) => x === b[i]);
@@ -1294,49 +1377,31 @@ function eqSheet() {
     <div class="hrow"><div style="font-size:17px;font-weight:700">Equalizador</div><button class="switch ${EQ.on ? 'on' : ''}" id="eqSw" role="switch" aria-checked="${EQ.on}" aria-label="Ligar equalizador"></button></div>
     <div class="chips" style="margin:0;padding:0;flex-wrap:wrap">${Object.keys(PRESETS).map((k) => `<button class="chip ${sameArr(g, PRESETS[k]) ? 'on' : ''}" data-pre="${k}">${k}</button>`).join('')}</div>
     ${EQF.map((b, i) => `<label class="eqrow"><span>${b.l}</span><input type="range" min="-12" max="12" step="1" value="${g[i]}" data-band="${i}" aria-label="${b.l}" style="--p:${((g[i] + 12) / 24) * 100}%"><b id="eqv${i}">${fmtDb(g[i])}</b></label>`).join('')}
-    <div class="warn">No iPhone, com o volume extra ou o equalizador ligados, a música pode parar quando você bloqueia a tela ou sai do app. Para ouvir com a tela bloqueada, deixe o volume em 100% e o equalizador desligado.</div>
+    <p style="margin:0;font-size:13px;line-height:1.45;color:var(--muted)">Funciona com a tela bloqueada. Ao trocar de música ou mudar um ajuste, o app leva alguns segundos para preparar o som.</p>
     <button class="sh-item cancel" data-close>Fechar</button></div>`, () => {});
   sheetHandler = null;
   const card = sheetEl.querySelector('.card2');
-  $('#eqSw').onclick = (e) => {
-    e.stopPropagation();
-    if (!EQ.on) {
-      EQ.on = true; store.set('op_eq_on', true);
-      ensureGraph(); if (ac) ac.resume().catch(() => {});
-      applyEq(); eqSheet(); if (ui.tab === 'settings') renderList();
-    } else {
-      EQ.on = false; store.set('op_eq_on', false);
-      if (ac && !needGraph()) { restartWithoutGraph('Desligando o equalizador'); return; }
-      applyEq(); eqSheet(); if (ui.tab === 'settings') renderList();
-    }
-  };
+  $('#eqSw').onclick = (e) => { e.stopPropagation(); EQ.on = !EQ.on; fxChanged(); eqSheet(); };
   card.querySelectorAll('[data-boost]').forEach((b) => {
     b.onclick = (e) => {
       e.stopPropagation();
       const v = +b.dataset.boost; if (v === EQ.boost) return;
-      EQ.boost = v; store.set('op_boost', v);
-      if (v > 1) { ensureGraph(); if (ac) ac.resume().catch(() => {}); }
-      if (ac && !needGraph()) { restartWithoutGraph('Voltando o volume para 100%'); return; }
-      applyEq(); eqSheet(); if (ui.tab === 'settings') renderList();
-      toast(`Volume ${Math.round(v * 100)}%`, 1200);
+      EQ.boost = v; fxChanged(); eqSheet(); toast(`Volume ${Math.round(v * 100)}%`, 1200);
     };
   });
   card.querySelectorAll('[data-pre]').forEach((b) => {
-    b.onclick = (e) => { e.stopPropagation(); EQ.g = PRESETS[b.dataset.pre].slice(); store.set('op_eq_g', EQ.g); applyEq(); eqSheet(); };
+    b.onclick = (e) => { e.stopPropagation(); EQ.g = PRESETS[b.dataset.pre].slice(); if (EQ.on) fxChanged(); else store.set('op_eq_g', EQ.g); eqSheet(); };
   });
   card.querySelectorAll('[data-band]').forEach((r) => {
     r.oninput = () => {
       const i = +r.dataset.band, v = +r.value;
       EQ.g[i] = v; r.style.setProperty('--p', ((v + 12) / 24) * 100 + '%');
-      $('#eqv' + i).textContent = fmtDb(v); applyEq();
+      $('#eqv' + i).textContent = fmtDb(v);
       card.querySelectorAll('[data-pre]').forEach((c) => c.classList.toggle('on', sameArr(EQ.g, PRESETS[c.dataset.pre])));
     };
-    r.onchange = () => store.set('op_eq_g', EQ.g);
+    r.onchange = () => { if (EQ.on) fxChanged(); else store.set('op_eq_g', EQ.g); };
   });
 }
-// O iPhone pausa o áudio do equalizador em segundo plano; retomamos quando o app volta.
-document.addEventListener('click', () => { if (ac && ac.state !== 'running') ac.resume().catch(() => {}); }, true);
-document.addEventListener('visibilitychange', () => { if (!document.hidden && ac && ac.state !== 'running') ac.resume().catch(() => {}); });
 
 /* ---------- Início ---------- */
 (async function init() {
